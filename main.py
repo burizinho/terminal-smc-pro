@@ -18,13 +18,13 @@ st.markdown("Plataforma Institucional: Análise Algorítmica, Gráficos de Fluxo
 
 # --- BARRA LATERAL ---
 st.sidebar.header("⚙️ Configurações Principais")
-ativo_ticker = st.sidebar.text_input("Símbolo do Ativo (Ticker)", value="BTC-USD", help="Use tickers do Yahoo Finance. Ex: AAPL, EURUSD=X, ETH-USD.")
+ativo_ticker = st.sidebar.text_input("Símbolo do Ativo (Ticker)", value="BTC-USD", help="Use tickers do Yahoo Finance. Ex: AAPL, EURUSD=X, ETH-USD, GC=F (Ouro), ZS=F (Soja).")
 intervalo_opcao = st.sidebar.selectbox("Timeframe", ['1h', '1d', '1wk'], index=1)
 periodos_frente = st.sidebar.slider("Prever quantos períodos à frente?", 1, 30, 5)
 
 st.sidebar.markdown("---")
 st.sidebar.header("🏦 Gestão de Banca (Position Sizing)")
-capital_banca = st.sidebar.number_input("Capital da sua Conta ($)", min_value=100.0, value=10000.0, step=100.0)
+capital_banca = st.sidebar.number_input("Capital da sua Conta (US$)", min_value=100.0, value=10000.0, step=100.0)
 risco_por_trade = st.sidebar.slider("Risco por Operação (%)", 0.1, 5.0, 1.0, step=0.1)
 
 st.sidebar.markdown("---")
@@ -40,7 +40,8 @@ n_arvores = st.sidebar.slider("Árvores de Decisão (Auto-ML)", min_value=50, ma
 # --- FUNÇÕES CORE ---
 @st.cache_data(ttl=3600)
 def carregar_dados(ticker, intervalo):
-    periodo_map = {'1h': '1mo', '1d': '2y', '1wk': '5y'}
+    # Correção: Margem maior (5y e 10y) para garantir histórico no diário/semanal
+    periodo_map = {'1h': '1mo', '1d': '5y', '1wk': '10y'}
     df = yf.download(ticker, period=periodo_map[intervalo], interval=intervalo, progress=False)
     
     if df.empty: return None
@@ -76,11 +77,10 @@ def processar_indicadores(df):
         df['BSL_Sweep'] = np.where((df['High'] > df['Recent_High'].shift(1)) & (df['Close'] < df['Recent_High'].shift(1)), 1, 0)
         df['SSL_Sweep'] = np.where((df['Low'] < df['Recent_Low'].shift(1)) & (df['Close'] > df['Recent_Low'].shift(1)), 1, 0)
         
-        # NOVO: Detector de Squeeze (Compressão de Volatilidade)
+        # Detector de Squeeze (Compressão de Volatilidade)
         df['BB_Upper'] = df['SMA_50'] + 2 * df['Close'].rolling(50).std()
         df['BB_Lower'] = df['SMA_50'] - 2 * df['Close'].rolling(50).std()
         df['BB_Width'] = (df['BB_Upper'] - df['BB_Lower']) / df['SMA_50']
-        # Identifica se a largura das bandas está no limite mais apertado dos últimos 100 períodos
         df['Squeeze'] = np.where(df['BB_Width'] < df['BB_Width'].rolling(100).quantile(0.1), 1, 0)
         
         high_low = df['High'] - df['Low']
@@ -93,7 +93,7 @@ def processar_indicadores(df):
         df.fillna(0, inplace=True)
         return df
     except Exception as e:
-        st.error(f"Erro: {e}")
+        st.error(f"Erro ao processar indicadores: {e}")
         return None
 
 def treinar_ia(df, periodos, n_estimadores):
@@ -101,12 +101,12 @@ def treinar_ia(df, periodos, n_estimadores):
     df_mod = df.iloc[:-periodos].copy()
     df_mod['Alvo'] = np.where(df_mod['Futuro'] > df_mod['Close'], 1, 0)
     
-    # Adicionada a feature de Squeeze à IA
     features = ['Tem_FVG', 'BOS', 'ChoCh', 'Order_Block', 'RSI', 'Tendencia_Alta', 'BSL_Sweep', 'SSL_Sweep', 'Squeeze']
     X = df_mod[features]
     y = df_mod['Alvo']
     
-    if len(X) < 50: return None, features, 0.0, None, None, None, 0.0, 0.0, None
+    if len(X) < 50: 
+        return None, features, 0.0, None, None, None, 0.0, 0.0, None
     
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
     modelo = RandomForestClassifier(n_estimators=n_estimadores, max_depth=6, random_state=42)
@@ -136,6 +136,11 @@ def encontrar_melhor_horizonte(df, features, n_arvores, max_periodos=30):
     melhor_confianca = 0
     melhor_periodo = 1
     melhor_sinal = "NEUTRO"
+    
+    # Proteção: Se o dataframe for muito curto, aborta a procura
+    if len(df) < 50:
+        return melhor_periodo, melhor_confianca, melhor_sinal
+        
     X_atual = df.iloc[-1:][features]
     
     for p in range(1, max_periodos + 1):
@@ -159,7 +164,7 @@ def encontrar_melhor_horizonte(df, features, n_arvores, max_periodos=30):
             
     return melhor_periodo, melhor_confianca, melhor_sinal
 
-# --- EXECUÇÃO ---
+# --- EXECUÇÃO PRINCIPAL ---
 df_bruto = carregar_dados(ativo_ticker, intervalo_opcao)
 
 if df_bruto is not None:
@@ -171,10 +176,11 @@ if df_bruto is not None:
         X_atual = ultimo[features]
         preco = float(ultimo['Close'].iloc[0])
         atr_atual = float(ultimo['ATR'].iloc[0])
-        preco_eq = ultimo['Equilibrium'].iloc[0] 
+        preco_eq = float(ultimo['Equilibrium'].iloc[0])
         
-        # Variáveis globais para os desenhos do gráfico
+        # Variáveis globais para os desenhos do gráfico e painel
         sinal = "NEUTRO ⏳ (Aguardar)"
+        cor = "off"
         stop_loss, take_profit, parcial_alvo = 0, 0, 0
         prev, conf = -1, 0
         
@@ -214,11 +220,12 @@ if df_bruto is not None:
             c2.metric(f"Previsão ({periodos_frente} períodos)", sinal, delta_color=cor)
             c3.metric("Confiança da IA", f"{conf:.1f}%")
             
-            melhor_p, melhor_c, melhor_s = encontrar_melhor_horizonte(df_final, features, n_arvores, 30)
-            if melhor_p != periodos_frente and melhor_c > conf:
-                st.info(f"🏆 **Radar Quantitativo:** A IA testou os 30 horizontes e descobriu que a maior certeza atual é para **{melhor_p} períodos**, com **{melhor_c:.1f}%** de probabilidade de **{melhor_s}**. Ajuste o slider!")
-            elif melhor_p == periodos_frente:
-                st.success(f"🏆 **Radar Quantitativo:** Excelente escolha! Os **{melhor_p} períodos** possuem a maior probabilidade de acerto encontrada ({melhor_c:.1f}%).")
+            if modelo is not None:
+                melhor_p, melhor_c, melhor_s = encontrar_melhor_horizonte(df_final, features, n_arvores, 30)
+                if melhor_p != periodos_frente and melhor_c > conf:
+                    st.info(f"🏆 **Radar Quantitativo:** A IA testou os 30 horizontes e descobriu que a maior certeza atual é para **{melhor_p} períodos**, com **{melhor_c:.1f}%** de probabilidade de **{melhor_s}**. Ajuste o slider!")
+                elif melhor_p == periodos_frente:
+                    st.success(f"🏆 **Radar Quantitativo:** Excelente escolha! Os **{melhor_p} períodos** possuem a maior probabilidade de acerto encontrada ({melhor_c:.1f}%).")
 
             st.markdown("---")
             st.subheader("🎯 Dimensionamento de Posição e Execução")
@@ -359,7 +366,7 @@ if df_bruto is not None:
             fig.add_trace(go.Bar(x=df_plot.index, y=df_plot['Volume'], marker_color=cores_volume, name="Volume"), row=2, col=1)
             fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot['SMA_50'], line=dict(color='orange', width=1), name="SMA 50"), row=1, col=1)
             
-            # --- NOVO: Projeção Visual de Risco/Retorno no Gráfico ---
+            # Projeção Visual de Risco/Retorno no Gráfico
             if sinal != "NEUTRO ⏳ (Aguardar)":
                 if intervalo_opcao == '1h': td = pd.Timedelta(hours=periodos_frente)
                 elif intervalo_opcao == '1d': td = pd.Timedelta(days=periodos_frente)
@@ -420,41 +427,44 @@ if df_bruto is not None:
             st.markdown("### 🧪 Laboratório Quantitativo")
             st.write(f"Simulação do desempenho do algoritmo ({n_arvores} Árvores) nos dados recentes de validação.")
             
-            c_acc, c_lucro, c_risk = st.columns(3)
-            c_acc.metric("Acurácia Direcional (Win Rate)", f"{acc*100:.1f}%")
-            
-            lucro_final = capital_curve.iloc[-1] if capital_curve is not None else 1000
-            retorno_pct = ((lucro_final - 1000) / 1000) * 100
-            c_lucro.metric("Retorno Simulado", f"US$ {lucro_final:,.2f}", f"{retorno_pct:.2f}% (Base: US$ 1,000)")
-            c_risk.metric("Risco / Desempenho", f"Sharpe: {sharpe:.2f}", f"Max DD: {max_dd:.1f}%", delta_color="inverse")
-            
-            st.subheader("📈 Curva de Capital (Equity Curve)")
-            if capital_curve is not None:
-                fig_eq = go.Figure()
-                fig_eq.add_trace(go.Scatter(x=test_dates, y=capital_curve, mode='lines', name='Curva', line=dict(color='cyan', width=2)))
-                fig_eq.add_hline(y=1000, line_dash="dash", line_color="gray")
-                fig_eq.update_layout(template="plotly_dark", height=400, yaxis_title="Saldo (US$)")
-                st.plotly_chart(fig_eq, use_container_width=True)
+            if modelo is not None:
+                c_acc, c_lucro, c_risk = st.columns(3)
+                c_acc.metric("Acurácia Direcional (Win Rate)", f"{acc*100:.1f}%")
                 
-            st.markdown("---")
-            col_tlog, col_btn = st.columns([0.8, 0.2])
-            with col_tlog: st.subheader("📋 Registo de Simulação (Trade Log)")
-            
-            if df_test_log is not None:
-                df_log = df_test_log[['Close', 'Previsao', 'Retorno_Periodo', 'Capital_Acumulado']].copy()
-                df_log['Sinal'] = np.where(df_log['Previsao'] == 1, 'LONG 📈', 'SHORT 📉')
-                df_log['Lucro/Prejuízo'] = (df_log['Retorno_Periodo'] * 100).map("{:.2f}%".format)
-                df_log['Saldo'] = df_log['Capital_Acumulado'].map("US$ {:,.2f}".format)
-                df_log['Preço'] = df_log['Close'].map("US$ {:,.2f}".format)
-                df_log = df_log[['Preço', 'Sinal', 'Lucro/Prejuízo', 'Saldo']]
+                lucro_final = capital_curve.iloc[-1] if capital_curve is not None else 1000
+                retorno_pct = ((lucro_final - 1000) / 1000) * 100
+                c_lucro.metric("Retorno Simulado", f"US$ {lucro_final:,.2f}", f"{retorno_pct:.2f}% (Base: US$ 1,000)")
+                c_risk.metric("Risco / Desempenho", f"Sharpe: {sharpe:.2f}", f"Max DD: {max_dd:.1f}%", delta_color="inverse")
                 
-                with col_btn:
-                    st.download_button(label="📥 CSV", data=df_log.to_csv().encode('utf-8'), file_name=f'tradelog_{ativo_ticker}.csv', mime='text/csv')
-                st.dataframe(df_log.tail(15).sort_index(ascending=False), use_container_width=True)
-            
-            st.markdown("---")
-            st.subheader("🧠 Cérebro da IA (Feature Importance)")
-            df_imp = pd.DataFrame({'Indicador': features, 'Importância': modelo.feature_importances_}).sort_values(by='Importância', ascending=True)
-            fig_imp = go.Figure(go.Bar(x=df_imp['Importância'], y=df_imp['Indicador'], orientation='h', marker_color='royalblue'))
-            fig_imp.update_layout(template="plotly_dark", height=350)
-            st.plotly_chart(fig_imp, use_container_width=True)
+                st.subheader("📈 Curva de Capital (Equity Curve)")
+                if capital_curve is not None:
+                    fig_eq = go.Figure()
+                    fig_eq.add_trace(go.Scatter(x=test_dates, y=capital_curve, mode='lines', name='Curva', line=dict(color='cyan', width=2)))
+                    fig_eq.add_hline(y=1000, line_dash="dash", line_color="gray")
+                    fig_eq.update_layout(template="plotly_dark", height=400, yaxis_title="Saldo (US$)")
+                    st.plotly_chart(fig_eq, use_container_width=True)
+                    
+                st.markdown("---")
+                col_tlog, col_btn = st.columns([0.8, 0.2])
+                with col_tlog: st.subheader("📋 Registo de Simulação (Trade Log)")
+                
+                if df_test_log is not None:
+                    df_log = df_test_log[['Close', 'Previsao', 'Retorno_Periodo', 'Capital_Acumulado']].copy()
+                    df_log['Sinal'] = np.where(df_log['Previsao'] == 1, 'LONG 📈', 'SHORT 📉')
+                    df_log['Lucro/Prejuízo'] = (df_log['Retorno_Periodo'] * 100).map("{:.2f}%".format)
+                    df_log['Saldo'] = df_log['Capital_Acumulado'].map("US$ {:,.2f}".format)
+                    df_log['Preço'] = df_log['Close'].map("US$ {:,.2f}".format)
+                    df_log = df_log[['Preço', 'Sinal', 'Lucro/Prejuízo', 'Saldo']]
+                    
+                    with col_btn:
+                        st.download_button(label="📥 CSV", data=df_log.to_csv().encode('utf-8'), file_name=f'tradelog_{ativo_ticker}.csv', mime='text/csv')
+                    st.dataframe(df_log.tail(15).sort_index(ascending=False), use_container_width=True)
+                
+                st.markdown("---")
+                st.subheader("🧠 Cérebro da IA (Feature Importance)")
+                df_imp = pd.DataFrame({'Indicador': features, 'Importância': modelo.feature_importances_}).sort_values(by='Importância', ascending=True)
+                fig_imp = go.Figure(go.Bar(x=df_imp['Importância'], y=df_imp['Indicador'], orientation='h', marker_color='royalblue'))
+                fig_imp.update_layout(template="plotly_dark", height=350)
+                st.plotly_chart(fig_imp, use_container_width=True)
+            else:
+                st.warning("⚠️ O ativo selecionado tem histórico insuficiente ou falta de liquidez no timeframe selecionado. A Inteligência Artificial requer pelo menos 50 velas para treinar e apresentar a simulação gráfica completa.")
